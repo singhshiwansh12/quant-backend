@@ -561,6 +561,37 @@ def get_trade_history(pid: int, limit: int = 100, db: Session = Depends(get_db))
         for t in trades
     ]
 
+@app.delete("/trades")
+async def clear_trades(pid: Optional[int] = None,
+                       current_user: DBUser = Depends(get_current_user),
+                       db: Session = Depends(get_db)):
+    if pid is not None:
+        product = db.query(DBProduct).filter(DBProduct.pid == pid).first()
+        if not product:
+            raise HTTPException(status_code=404, detail="Product not found")
+        deleted = db.query(DBTrade).filter(DBTrade.product_id == pid).delete(synchronize_session=False)
+        price_history[pid] = []
+        last_prices[pid] = product.base_price
+    else:
+        deleted = db.query(DBTrade).delete(synchronize_session=False)
+        for p in db.query(DBProduct).all():
+            price_history[p.pid] = []
+            last_prices[p.pid] = p.base_price
+
+    # Re-seed bot inventory so bots can keep providing two-sided liquidity
+    admin = db.query(DBUser).filter(DBUser.name == "admin").first()
+    if admin:
+        for bot_name, product_name in BOT_PRODUCT_ASSIGNMENTS.items():
+            bot_id = BOT_IDS.get(bot_name)
+            p = db.query(DBProduct).filter(DBProduct.name == product_name).first()
+            if bot_id and p and (pid is None or p.pid == pid):
+                if get_user_holdings(db, bot_id, p.pid) < 500:
+                    db.add(DBTrade(product_id=p.pid, price=p.base_price,
+                                   quantity=2000, buyer_id=bot_id, seller_id=admin.id))
+    db.commit()
+    await manager.broadcast(json.dumps({"type": "TRADES_CLEARED", "product_id": pid}))
+    return {"message": "Trades cleared from database", "deleted": deleted}
+
 @app.get("/price-history/{pid}")
 def get_price_history(pid: int):
     return price_history.get(pid, [])
