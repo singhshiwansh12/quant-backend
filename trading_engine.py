@@ -12,7 +12,7 @@ from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconn
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, DateTime
+from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, DateTime, or_
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from passlib.context import CryptContext
 from jose import JWTError, jwt
@@ -585,8 +585,13 @@ def get_order_book(pid: int, db: Session = Depends(get_db)):
     }
 
 @app.get("/trade-history/{pid}")
-def get_trade_history(pid: int, limit: int = 100, db: Session = Depends(get_db)):
-    trades = (db.query(DBTrade).filter(DBTrade.product_id == pid)
+def get_trade_history(pid: int, limit: int = 100,
+                      current_user: DBUser = Depends(get_current_user),
+                      db: Session = Depends(get_db)):
+    trades = (db.query(DBTrade)
+              .filter(DBTrade.product_id == pid,
+                      or_(DBTrade.buyer_id == current_user.id,
+                          DBTrade.seller_id == current_user.id))
               .order_by(DBTrade.id.desc()).limit(limit).all())
     user_ids = {t.buyer_id for t in trades} | {t.seller_id for t in trades}
     users_map = {
@@ -607,6 +612,8 @@ def get_trade_history(pid: int, limit: int = 100, db: Session = Depends(get_db))
 async def clear_trades(pid: Optional[int] = None,
                        current_user: DBUser = Depends(get_current_user),
                        db: Session = Depends(get_db)):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin privileges required")
     if pid is not None:
         product = db.query(DBProduct).filter(DBProduct.pid == pid).first()
         if not product:
