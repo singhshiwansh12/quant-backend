@@ -28,13 +28,16 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 # ── DATABASE (PostgreSQL in prod, SQLite fallback for local) ─────────────────
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
 
 if DATABASE_URL:
     engine = create_engine(
         DATABASE_URL,
         pool_size=10,
-        max_overflow=20
+        max_overflow=20,
+        pool_pre_ping=True,
     )
 else:
     DATABASE_URL = "sqlite:///./trading_live.db"
@@ -164,6 +167,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.get("/")
+def healthcheck():
+    return {"status": "ok", "service": "quant-terminal"}
+
 def get_db():
     db = SessionLocal()
     try:
@@ -263,6 +270,44 @@ async def startup():
 
     for i, (bot_name, product_name) in enumerate(BOT_PRODUCT_ASSIGNMENTS.items()):
         asyncio.create_task(single_bot_loop(bot_name, product_name, initial_delay=1 + i * 0.1))
+    asyncio.create_task(cleanup_old_records_loop())
+
+async def cleanup_old_records_loop():
+    """Periodically prune old bot-to-bot trades and closed orders so DB stays light."""
+    while True:
+        await asyncio.sleep(300)  # every 5 minutes
+        db = SessionLocal()
+        try:
+            bot_ids = list(BOT_IDS.values())
+            # 1. Keep only the latest 200 CLOSED (FILLED/CANCELLED) orders
+            closed_ids = [
+                oid for (oid,) in db.query(DBOrder.id)
+                .filter(DBOrder.status.in_(["FILLED", "CANCELLED"]))
+                .order_by(DBOrder.id.desc())
+                .offset(200)
+                .all()
+            ]
+            if closed_ids:
+                db.query(DBOrder).filter(DBOrder.id.in_(closed_ids)).delete(synchronize_session=False)
+
+            # 2. Keep only the latest 500 bot-to-bot trades (preserve all user/admin trades)
+            if bot_ids:
+                old_bot_trade_ids = [
+                    tid for (tid,) in db.query(DBTrade.id)
+                    .filter(DBTrade.buyer_id.in_(bot_ids), DBTrade.seller_id.in_(bot_ids))
+                    .order_by(DBTrade.id.desc())
+                    .offset(500)
+                    .all()
+                ]
+                if old_bot_trade_ids:
+                    db.query(DBTrade).filter(DBTrade.id.in_(old_bot_trade_ids)).delete(synchronize_session=False)
+
+            db.commit()
+        except Exception as e:
+            print(f"[DB CLEANUP ERROR] {e}")
+            db.rollback()
+        finally:
+            db.close()
 
 # ── BOT ENGINE ───────────────────────────────────────────────────────────────
 
