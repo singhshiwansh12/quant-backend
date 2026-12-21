@@ -6,12 +6,12 @@
 import json, heapq, random, asyncio, os
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, DateTime
 from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from passlib.context import CryptContext
@@ -109,10 +109,22 @@ class ConnectionManager:
         for d in dead:
             self.disconnect(d)
 
-manager     = ConnectionManager()
+manager       = ConnectionManager()
 order_books: dict = defaultdict(lambda: {"BUY": [], "SELL": []})
 last_prices: dict[int, float] = {}
 price_history: dict[int, list] = defaultdict(list)   # pid → last 200 (price, ts) snapshots
+product_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+def record_price(pid: int, price: float, ts: Optional[datetime] = None, qty: int = 1):
+    last_prices[pid] = price
+    snap = price_history[pid]
+    snap.append({
+        "price": price,
+        "qty": qty,
+        "ts": (ts or datetime.now(timezone.utc)).isoformat()
+    })
+    if len(snap) > 200:
+        price_history[pid] = snap[-200:]
 
 # ── SEED DATA ────────────────────────────────────────────────────────────────
 
@@ -186,6 +198,12 @@ def get_active_sell_commitments(db: Session, user_id: int, product_id: int) -> i
                        DBOrder.type == "SELL",
                        DBOrder.status.in_(["PENDING", "PARTIAL"])).all()) or 0
 
+def get_active_buy_commitments(db: Session, user_id: int) -> float:
+    return sum(p * q for p, q in db.query(DBOrder.price, DBOrder.quantity)
+               .filter(DBOrder.user_id == user_id,
+                       DBOrder.type == "BUY",
+                       DBOrder.status.in_(["PENDING", "PARTIAL"])).all()) or 0.0
+
 # ── STARTUP ──────────────────────────────────────────────────────────────────
 
 @app.on_event("startup")
@@ -198,7 +216,28 @@ async def startup():
         db.commit()
 
         for p in db.query(DBProduct).all():
-            last_prices[p.pid] = p.base_price
+            recent_trades = (db.query(DBTrade)
+                             .filter(DBTrade.product_id == p.pid)
+                             .order_by(DBTrade.id.desc())
+                             .limit(200)
+                             .all())
+            if recent_trades:
+                for t in reversed(recent_trades):
+                    record_price(p.pid, t.price, t.timestamp, t.quantity)
+            else:
+                last_prices[p.pid] = p.base_price
+
+        # Reload open limit orders into in-memory order books after restart
+        order_books.clear()
+        open_orders = (db.query(DBOrder)
+                       .filter(DBOrder.status.in_(["PENDING", "PARTIAL"]))
+                       .order_by(DBOrder.id.asc())
+                       .all())
+        for o in open_orders:
+            if o.type == "BUY":
+                heapq.heappush(order_books[o.product_id]["BUY"], (-o.price, o.id, o.quantity, o.user_id))
+            elif o.type == "SELL":
+                heapq.heappush(order_books[o.product_id]["SELL"], (o.price, o.id, o.quantity, o.user_id))
 
         for u in SEED_USERS:
             if not db.query(DBUser).filter(DBUser.name == u["name"]).first():
@@ -245,45 +284,65 @@ async def run_bot_cycle(bot_name: str, product_name: str):
         if not bot_id or not product:
             return
         pid  = product.pid
-        base = last_prices.get(pid, product.base_price)
+        mid  = last_prices.get(pid, product.base_price)
 
-        sigma     = base * 0.05
-        raw_price = random.gauss(base, sigma)
-        raw_price = max(base * 0.80, min(base * 1.20, raw_price))
-        price     = round(raw_price, 2)
-        qty       = random.randint(1, 5)
+        # Gentle fair-price walk + inventory skew
+        drift = random.gauss(0, mid * 0.004)
+        fair  = max(product.base_price * 0.50, min(product.base_price * 2.00, mid + drift))
 
         bot_user = db.query(DBUser).filter(DBUser.id == bot_id).first()
-        avail    = get_user_holdings(db, bot_id, pid) - get_active_sell_commitments(db, bot_id, pid)
+        holdings = get_user_holdings(db, bot_id, pid)
+        if holdings > 3000:
+            fair *= 0.998   # heavy inventory -> skew lower to sell
+        elif holdings < 500:
+            fair *= 1.002   # low inventory -> skew higher to buy
 
-        if avail < 100:
-            otype = "BUY"
-        elif avail > 5000:
-            otype = "SELL"
-        else:
-            otype = random.choice(["BUY", "SELL"])
+        half_spread = random.uniform(0.002, 0.008)
+        bid_price   = max(0.01, round(fair * (1 - half_spread), 2))
+        ask_price   = max(bid_price + 0.01, round(fair * (1 + half_spread), 2))
+        bid_qty     = random.randint(2, 10)
+        ask_qty     = random.randint(2, 10)
 
-        if otype == "BUY"  and bot_user.wallet_balance < price * qty: return
-        if otype == "SELL" and avail < qty: return
+        trades = []
+        last_otype = "BUY"
+        last_price_quoted = bid_price
+        last_qty_quoted = bid_qty
 
-        order = DBOrder(user_id=bot_id, product_id=pid, price=price, quantity=qty, type=otype)
-        db.add(order); db.commit(); db.refresh(order)
+        async with product_locks[pid]:
+            # Cancel bot's stale open quotes on this product so book stays fresh
+            db.query(DBOrder).filter(
+                DBOrder.user_id == bot_id,
+                DBOrder.product_id == pid,
+                DBOrder.status.in_(["PENDING", "PARTIAL"])
+            ).update({"status": "CANCELLED"}, synchronize_session=False)
+            db.commit()
 
-        if otype == "BUY":
-            heapq.heappush(order_books[pid]["BUY"],  (-price, order.id, qty, bot_id))
-        else:
-            heapq.heappush(order_books[pid]["SELL"], (price, order.id, qty, bot_id))
+            avail_funds = bot_user.wallet_balance - get_active_buy_commitments(db, bot_id)
+            if avail_funds >= bid_price * bid_qty:
+                buy_order = DBOrder(user_id=bot_id, product_id=pid, price=bid_price, quantity=bid_qty, type="BUY")
+                db.add(buy_order); db.commit(); db.refresh(buy_order)
+                heapq.heappush(order_books[pid]["BUY"], (-bid_price, buy_order.id, bid_qty, bot_id))
 
-        trades = match_orders_sync(db, pid)
+            avail_holdings = holdings - get_active_sell_commitments(db, bot_id, pid)
+            if avail_holdings >= ask_qty:
+                sell_order = DBOrder(user_id=bot_id, product_id=pid, price=ask_price, quantity=ask_qty, type="SELL")
+                db.add(sell_order); db.commit(); db.refresh(sell_order)
+                heapq.heappush(order_books[pid]["SELL"], (ask_price, sell_order.id, ask_qty, bot_id))
+                last_otype = "SELL"
+                last_price_quoted = ask_price
+                last_qty_quoted = ask_qty
+
+            trades = match_orders_sync(db, pid)
+
         for t in trades:
             await manager.broadcast(json.dumps(t))
 
         if random.random() > 0.6:
             await manager.broadcast(json.dumps({
                 "type": "BOT_ORDER", "bot": bot_name, "product": product_name,
-                "product_id": pid, "order_type": otype, "price": price, "qty": qty
+                "product_id": pid, "order_type": last_otype, "price": last_price_quoted, "qty": last_qty_quoted
             }))
-            await manager.broadcast(json.dumps({"type": "UPDATE_BOOK"}))
+        await manager.broadcast(json.dumps({"type": "UPDATE_BOOK"}))
     finally:
         db.close()
 
@@ -315,22 +374,34 @@ def match_orders_sync(db: Session, pid: int) -> list:
         s_price, s_oid, s_qty, seller_id = heapq.heappop(sells)
         b_price = -b_neg
 
-        trade_qty   = min(b_qty, s_qty)
-        trade_price = round((b_price + s_price) / 2, 2)
-        last_prices[pid] = trade_price
+        # Self-Trade Prevention: cancel the older order and keep the newer one
+        if buyer_id == seller_id:
+            if b_oid < s_oid:
+                db.query(DBOrder).filter(DBOrder.id == b_oid).update({"status": "CANCELLED"}, synchronize_session=False)
+                heapq.heappush(sells, (s_price, s_oid, s_qty, seller_id))
+            else:
+                db.query(DBOrder).filter(DBOrder.id == s_oid).update({"status": "CANCELLED"}, synchronize_session=False)
+                heapq.heappush(buys, (-b_price, b_oid, b_qty, buyer_id))
+            db.commit()
+            continue
 
-        # Record price in in-memory history (keep last 200 points)
-        snap = price_history[pid]
-        snap.append({"price": trade_price, "ts": datetime.now(timezone.utc).isoformat()})
-        if len(snap) > 200:
-            price_history[pid] = snap[-200:]
+        trade_qty   = min(b_qty, s_qty)
+        # Price-time priority: execute at the resting (maker) order's price
+        trade_price = round(s_price if b_oid > s_oid else b_price, 2)
 
         buyer  = db.query(DBUser).filter(DBUser.id == buyer_id).first()
         seller = db.query(DBUser).filter(DBUser.id == seller_id).first()
 
-        if buyer_id != seller_id:
-            if buyer:  buyer.wallet_balance  -= trade_qty * trade_price
-            if seller: seller.wallet_balance += trade_qty * trade_price
+        if buyer and buyer.role != "admin" and buyer.wallet_balance < trade_qty * trade_price:
+            db.query(DBOrder).filter(DBOrder.id == b_oid).update({"status": "CANCELLED"}, synchronize_session=False)
+            db.commit()
+            heapq.heappush(sells, (s_price, s_oid, s_qty, seller_id))
+            continue
+
+        record_price(pid, trade_price, qty=trade_qty)
+
+        if buyer:  buyer.wallet_balance  -= trade_qty * trade_price
+        if seller: seller.wallet_balance += trade_qty * trade_price
 
         db.add(DBTrade(product_id=pid, price=trade_price, quantity=trade_qty,
                        buyer_id=buyer_id, seller_id=seller_id))
@@ -367,9 +438,9 @@ class UserRequest(BaseModel):
 
 class OrderRequest(BaseModel):
     product_id: int
-    price: float
-    quantity: int
-    type: str
+    price: float = Field(default=0.0, ge=0)
+    quantity: int = Field(..., gt=0)
+    type: Literal["BUY", "SELL"]
     market: bool = False
 
 # ── AUTH ROUTES ───────────────────────────────────────────────────────────────
@@ -413,9 +484,14 @@ def get_products(db: Session = Depends(get_db)):
     return products
 
 @app.get("/order-book/{pid}")
-def get_order_book(pid: int):
-    buys  = sorted(order_books[pid]["BUY"],  key=lambda x: -x[0])
-    sells = sorted(order_books[pid]["SELL"], key=lambda x:  x[0])
+def get_order_book(pid: int, db: Session = Depends(get_db)):
+    active_ids = {
+        oid for (oid,) in db.query(DBOrder.id)
+        .filter(DBOrder.product_id == pid, DBOrder.status.in_(["PENDING", "PARTIAL"]))
+        .all()
+    }
+    buys  = sorted([b for b in order_books[pid]["BUY"]  if b[1] in active_ids], key=lambda x: -x[0])
+    sells = sorted([s for s in order_books[pid]["SELL"] if s[1] in active_ids], key=lambda x:  x[0])
     return {
         "bids": [{"price": -b[0], "qty": b[2]} for b in buys[:15]],
         "asks": [{"price":  s[0], "qty": s[2]} for s in sells[:15]],
@@ -425,17 +501,20 @@ def get_order_book(pid: int):
 def get_trade_history(pid: int, limit: int = 100, db: Session = Depends(get_db)):
     trades = (db.query(DBTrade).filter(DBTrade.product_id == pid)
               .order_by(DBTrade.id.desc()).limit(limit).all())
-    result = []
-    for t in trades:
-        buyer  = db.query(DBUser).filter(DBUser.id == t.buyer_id).first()
-        seller = db.query(DBUser).filter(DBUser.id == t.seller_id).first()
-        result.append({
+    user_ids = {t.buyer_id for t in trades} | {t.seller_id for t in trades}
+    users_map = {
+        u.id: u.name
+        for u in db.query(DBUser).filter(DBUser.id.in_(user_ids)).all()
+    } if user_ids else {}
+    return [
+        {
             "id": t.id, "price": t.price, "quantity": t.quantity,
-            "buyer":  buyer.name  if buyer  else "?",
-            "seller": seller.name if seller else "?",
+            "buyer":  users_map.get(t.buyer_id, "?"),
+            "seller": users_map.get(t.seller_id, "?"),
             "timestamp": t.timestamp.isoformat() if t.timestamp else None
-        })
-    return result
+        }
+        for t in trades
+    ]
 
 @app.get("/price-history/{pid}")
 def get_price_history(pid: int):
@@ -450,73 +529,145 @@ async def place_order(order: OrderRequest, db: Session = Depends(get_db),
     if not product:
         raise HTTPException(status_code=400, detail="Invalid product")
 
-    # ── INSTANT MARKET ORDER ──
+    is_admin_or_exempt = current_user.role in ("admin", "seller") or current_user.id in BOT_IDS.values()
+
+    # ── INSTANT MARKET ORDER (Order Book Sweep) ──
     if order.market:
-        cost = order.price * order.quantity
-        if order.type == "BUY" and current_user.wallet_balance < cost:
-            raise HTTPException(status_code=400, detail="Insufficient funds for Instant Buy")
-        if order.type == "SELL":
+        if order.type == "SELL" and not is_admin_or_exempt:
             avail = (get_user_holdings(db, current_user.id, order.product_id)
                      - get_active_sell_commitments(db, current_user.id, order.product_id))
             if order.quantity > avail:
-                raise HTTPException(status_code=400, detail="Insufficient holdings for Instant Sell")
+                raise HTTPException(status_code=400, detail="Insufficient holdings for Market Sell")
 
-        bot_name = next((bn for bn, pn in BOT_PRODUCT_ASSIGNMENTS.items()
-                         if pn == product.name), None)
-        bot_id = BOT_IDS.get(bot_name)
-        if not bot_id:
-            raise HTTPException(status_code=500, detail="No market maker available")
+        executed_trades = []
+        remaining = order.quantity
+        filled_qty = 0
+        total_value = 0.0
 
-        trade_price = order.price
-        last_prices[order.product_id] = trade_price
+        async with product_locks[order.product_id]:
+            book_side = order_books[order.product_id]["SELL" if order.type == "BUY" else "BUY"]
+            skipped_self = []
 
-        if order.type == "BUY":
-            current_user.wallet_balance -= cost
-            bot_user = db.query(DBUser).filter(DBUser.id == bot_id).first()
-            bot_user.wallet_balance += cost
-            t = DBTrade(product_id=order.product_id, price=trade_price,
-                        quantity=order.quantity, buyer_id=current_user.id, seller_id=bot_id)
-        else:
-            current_user.wallet_balance += cost
-            bot_user = db.query(DBUser).filter(DBUser.id == bot_id).first()
-            bot_user.wallet_balance -= cost
-            t = DBTrade(product_id=order.product_id, price=trade_price,
-                        quantity=order.quantity, buyer_id=bot_id, seller_id=current_user.id)
+            while remaining > 0 and book_side:
+                entry = heapq.heappop(book_side)
+                if order.type == "BUY":
+                    level_price, oid, o_qty, counter_id = entry
+                else:
+                    neg_price, oid, o_qty, counter_id = entry
+                    level_price = -neg_price
 
-        db.add(t); db.commit()
-        await manager.broadcast(json.dumps({
-            "type": "TRADE", "product_id": order.product_id,
-            "price": trade_price, "quantity": order.quantity,
-            "buyer":  current_user.name if order.type == "BUY"  else bot_name,
-            "seller": bot_name           if order.type == "BUY"  else current_user.name,
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }))
-        return {"message": "Market Order Filled", "price": trade_price}
+                db_order = db.query(DBOrder).filter(DBOrder.id == oid).first()
+                if not db_order or db_order.status not in ("PENDING", "PARTIAL"):
+                    continue
+
+                # Self-Trade Prevention: skip own resting orders
+                if counter_id == current_user.id:
+                    skipped_self.append(entry)
+                    continue
+
+                counter_user = db.query(DBUser).filter(DBUser.id == counter_id).first()
+                trade_qty = min(remaining, o_qty)
+                trade_price = round(level_price, 2)
+
+                if order.type == "BUY":
+                    if current_user.role != "admin":
+                        avail_funds = current_user.wallet_balance - get_active_buy_commitments(db, current_user.id)
+                        max_affordable = int(avail_funds // trade_price)
+                        if max_affordable <= 0:
+                            heapq.heappush(book_side, entry)
+                            break
+                        trade_qty = min(trade_qty, max_affordable)
+                    buyer, seller = current_user, counter_user
+                else:
+                    if counter_user and counter_user.role != "admin" and counter_user.wallet_balance < trade_qty * trade_price:
+                        db.query(DBOrder).filter(DBOrder.id == oid).update({"status": "CANCELLED"}, synchronize_session=False)
+                        db.commit()
+                        continue
+                    buyer, seller = counter_user, current_user
+
+                cost = trade_qty * trade_price
+                if buyer:  buyer.wallet_balance  -= cost
+                if seller: seller.wallet_balance += cost
+
+                db.add(DBTrade(
+                    product_id=order.product_id, price=trade_price, quantity=trade_qty,
+                    buyer_id=buyer.id if buyer else current_user.id,
+                    seller_id=seller.id if seller else current_user.id
+                ))
+
+                if o_qty > trade_qty:
+                    rem_counter = o_qty - trade_qty
+                    db.query(DBOrder).filter(DBOrder.id == oid).update(
+                        {"status": "PARTIAL", "quantity": rem_counter}, synchronize_session=False)
+                    if order.type == "BUY":
+                        heapq.heappush(book_side, (level_price, oid, rem_counter, counter_id))
+                    else:
+                        heapq.heappush(book_side, (-level_price, oid, rem_counter, counter_id))
+                else:
+                    db.query(DBOrder).filter(DBOrder.id == oid).update(
+                        {"status": "FILLED"}, synchronize_session=False)
+
+                db.commit()
+                record_price(order.product_id, trade_price, qty=trade_qty)
+
+                remaining -= trade_qty
+                filled_qty += trade_qty
+                total_value += cost
+
+                executed_trades.append({
+                    "type": "TRADE", "product_id": order.product_id,
+                    "price": trade_price, "quantity": trade_qty,
+                    "buyer":  buyer.name  if buyer  else "?",
+                    "seller": seller.name if seller else "?",
+                    "timestamp": datetime.now(timezone.utc).isoformat()
+                })
+
+            for s_entry in skipped_self:
+                heapq.heappush(book_side, s_entry)
+
+        if filled_qty == 0:
+            raise HTTPException(status_code=400, detail="No liquidity available in order book")
+
+        for t in executed_trades:
+            await manager.broadcast(json.dumps(t))
+        await manager.broadcast(json.dumps({"type": "UPDATE_BOOK"}))
+
+        avg_price = round(total_value / filled_qty, 2)
+        return {
+            "message": "Market Order Filled" if remaining == 0 else "Market Order Partially Filled",
+            "filled_qty": filled_qty,
+            "avg_price": avg_price,
+            "price": avg_price
+        }
 
     # ── LIMIT ORDER ──
+    if order.price <= 0:
+        raise HTTPException(status_code=400, detail="Price must be greater than 0 for Limit Orders")
     if order.type == "BUY":
-        if current_user.wallet_balance < order.price * order.quantity:
-            raise HTTPException(status_code=400, detail="Insufficient funds")
+        if current_user.role != "admin":
+            avail_funds = current_user.wallet_balance - get_active_buy_commitments(db, current_user.id)
+            if avail_funds < order.price * order.quantity:
+                raise HTTPException(status_code=400, detail="Insufficient available funds (check open buy orders)")
     else:
-        is_exempt = current_user.role in ("admin", "seller") or current_user.id in BOT_IDS.values()
-        if not is_exempt:
+        if not is_admin_or_exempt:
             avail = (get_user_holdings(db, current_user.id, order.product_id)
                      - get_active_sell_commitments(db, current_user.id, order.product_id))
             if order.quantity > avail:
                 raise HTTPException(status_code=400, detail="Naked shorting not allowed")
 
-    new_order = DBOrder(user_id=current_user.id, product_id=order.product_id,
-                        price=order.price, quantity=order.quantity, type=order.type)
-    db.add(new_order); db.commit(); db.refresh(new_order)
+    async with product_locks[order.product_id]:
+        new_order = DBOrder(user_id=current_user.id, product_id=order.product_id,
+                            price=round(order.price, 2), quantity=order.quantity, type=order.type)
+        db.add(new_order); db.commit(); db.refresh(new_order)
 
-    if order.type == "BUY":
-        heapq.heappush(order_books[order.product_id]["BUY"],
-                       (-order.price, new_order.id, order.quantity, current_user.id))
-    else:
-        heapq.heappush(order_books[order.product_id]["SELL"],
-                       (order.price, new_order.id, order.quantity, current_user.id))
+        if order.type == "BUY":
+            heapq.heappush(order_books[order.product_id]["BUY"],
+                           (-new_order.price, new_order.id, order.quantity, current_user.id))
+        else:
+            heapq.heappush(order_books[order.product_id]["SELL"],
+                           (new_order.price, new_order.id, order.quantity, current_user.id))
 
-    trades = match_orders_sync(db, order.product_id)
+        trades = match_orders_sync(db, order.product_id)
     for t in trades:
         await manager.broadcast(json.dumps(t))
     await manager.broadcast(json.dumps({"type": "UPDATE_BOOK"}))
@@ -557,6 +708,7 @@ async def cancel_order(oid: int, current_user: DBUser = Depends(get_current_user
         raise HTTPException(status_code=400, detail="Order cannot be cancelled")
     db.query(DBOrder).filter(DBOrder.id == oid).update({"status": "CANCELLED"})
     db.commit()
+    await manager.broadcast(json.dumps({"type": "UPDATE_BOOK"}))
     return {"message": "Order cancelled"}
 
 # ── BOT TRIGGER ROUTE ─────────────────────────────────────────────────────────
