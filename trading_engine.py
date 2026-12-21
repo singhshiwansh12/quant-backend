@@ -25,17 +25,23 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 300
 pwd_context   = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
-# ── DATABASE (PostgreSQL) ────────────────────────────────────────────────────
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql://user:password@host:port/database"  # ⬅️ YAHAN APNA URL DAALO
-)
+# ── DATABASE (PostgreSQL in prod, SQLite fallback for local) ─────────────────
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-engine = create_engine(
-    DATABASE_URL,
-    pool_size=10,
-    max_overflow=20
-)
+if DATABASE_URL:
+    engine = create_engine(
+        DATABASE_URL,
+        pool_size=10,
+        max_overflow=20
+    )
+else:
+    DATABASE_URL = "sqlite:///./trading_live.db"
+    engine = create_engine(
+        DATABASE_URL,
+        connect_args={"check_same_thread": False}
+    )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base         = declarative_base()
@@ -135,9 +141,16 @@ BOT_IDS: dict[str, int] = {}
 
 # ── APP SETUP ────────────────────────────────────────────────────────────────
 
+ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+
 app = FastAPI(title="Quant Terminal v11")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
-                   allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS if ALLOWED_ORIGINS else ["*"],
+    allow_credentials=bool(ALLOWED_ORIGINS),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 def get_db():
     db = SessionLocal()
@@ -149,9 +162,13 @@ def get_db():
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> DBUser:
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    except JWTError:
+        sub = payload.get("sub")
+        user_id = int(sub) if sub is not None else None
+    except (JWTError, ValueError, TypeError):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
-    user = db.query(DBUser).filter(DBUser.id == int(payload.get("sub"))).first()
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    user = db.query(DBUser).filter(DBUser.id == user_id).first()
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     return user
