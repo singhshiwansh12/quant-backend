@@ -318,8 +318,8 @@ async def single_bot_loop(bot_name: str, product_name: str, initial_delay: float
             await run_bot_cycle(bot_name, product_name)
         except Exception as e:
             print(f"[{bot_name} ERROR] {e}")
-        # 🐢 Speed fix: bots ab har 3–5 second mein ek trade karenge (pehle 0.5–1.5 tha)
-        await asyncio.sleep(random.uniform(3.0, 5.0))
+        # ⚡ Fast bot cycle: har 0.8–1.8 second mein quote/match karega
+        await asyncio.sleep(random.uniform(0.8, 1.8))
 
 async def run_bot_cycle(bot_name: str, product_name: str):
     db = SessionLocal()
