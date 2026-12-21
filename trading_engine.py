@@ -678,6 +678,8 @@ def _reset_all_sync():
 
 @app.post("/reset-all")
 async def reset_all(current_user: DBUser = Depends(get_current_user)):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin privileges required")
     counts = await asyncio.to_thread(_reset_all_sync)
     await manager.broadcast(json.dumps({"type": "TRADES_CLEARED", "product_id": None}))
     await manager.broadcast(json.dumps({"type": "UPDATE_BOOK"}))
