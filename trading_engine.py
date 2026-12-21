@@ -634,6 +634,55 @@ async def clear_trades(pid: Optional[int] = None,
     await manager.broadcast(json.dumps({"type": "TRADES_CLEARED", "product_id": pid}))
     return {"message": "Trades cleared from database", "deleted": deleted}
 
+def _reset_all_sync():
+    db = SessionLocal()
+    try:
+        products = db.query(DBProduct).all()
+        locks = [product_locks[p.pid] for p in products]
+        for lk in locks:
+            lk.acquire()
+        try:
+            del_trades = db.query(DBTrade).delete(synchronize_session=False)
+            del_orders = db.query(DBOrder).delete(synchronize_session=False)
+            order_books.clear()
+            cancelled_order_ids.clear()
+
+            for p in products:
+                price_history[p.pid] = []
+                last_prices[p.pid] = p.base_price
+
+            seed_wallets = {u["name"]: u["wallet"] for u in SEED_USERS}
+            for u in db.query(DBUser).all():
+                if u.name in seed_wallets:
+                    u.wallet_balance = seed_wallets[u.name]
+                elif u.name in BOT_PRODUCT_ASSIGNMENTS:
+                    u.wallet_balance = 10_000_000.0
+                else:
+                    u.wallet_balance = 100_000.0
+
+            admin = db.query(DBUser).filter(DBUser.name == "admin").first()
+            if admin:
+                for bot_name, product_name in BOT_PRODUCT_ASSIGNMENTS.items():
+                    bot_id = BOT_IDS.get(bot_name)
+                    p = next((x for x in products if x.name == product_name), None)
+                    if bot_id and p:
+                        db.add(DBTrade(product_id=p.pid, price=p.base_price,
+                                       quantity=2000, buyer_id=bot_id, seller_id=admin.id))
+            db.commit()
+            return {"deleted_trades": del_trades, "deleted_orders": del_orders}
+        finally:
+            for lk in reversed(locks):
+                lk.release()
+    finally:
+        db.close()
+
+@app.post("/reset-all")
+async def reset_all(current_user: DBUser = Depends(get_current_user)):
+    counts = await asyncio.to_thread(_reset_all_sync)
+    await manager.broadcast(json.dumps({"type": "TRADES_CLEARED", "product_id": None}))
+    await manager.broadcast(json.dumps({"type": "UPDATE_BOOK"}))
+    return {"message": "All trades, orders, prices, and wallets reset", **counts}
+
 @app.get("/price-history/{pid}")
 def get_price_history(pid: int):
     return price_history.get(pid, [])
